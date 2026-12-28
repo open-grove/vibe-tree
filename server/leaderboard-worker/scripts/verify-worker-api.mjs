@@ -163,6 +163,23 @@ FROM seq;
     "v2 transition should tombstone legacy compatibility buckets",
   );
 
+  const legacyBatch = {
+    deviceId: "old-client",
+    entries: Array.from({ length: 500 }, (_, i) => ({
+      id: `codex-session:bulk-${i}`, createdAt: "2026-05-01T13:00:00.000Z", source: "codex-session", tokens: 10 + i,
+    })),
+    modelStats: Array.from({ length: 81 }, (_, i) => ({
+      date: "2026-05-01", source: "codex-session", model: `model's-${i}`, tokens: 20 + i,
+    })),
+  };
+  for (let i = 0; i < 2; i++) {
+    const result = await requestJson("/api/tree/events", { method: "POST", token: transitionToken, body: legacyBatch });
+    assert(result.synced === 500 && result.syncedModelStats === 81, "preserve logical row counts on legacy retries");
+  }
+  const replayed = await requestJson("/api/tree?protocol=1", { token: transitionToken });
+  assert(replayed.entries.filter((e) => e.deviceId === "old-client").length === 500, "legacy retries should not duplicate events");
+  assert(replayed.modelStats.some((s) => s.model === "model's-80" && s.tokens === 100), "last model row should bind safely");
+
   const bulkUsageBuckets = Array.from({ length: 200 }, (_, index) => ({
     id: `hour-v2-bulk-${String(index).padStart(3, "0")}`,
     startedAt: new Date(Date.parse("2026-05-01T00:00:00.000Z") + index * 3_600_000).toISOString(),

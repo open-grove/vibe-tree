@@ -1566,11 +1566,12 @@ async function syncCloudTreeEvents(request: Request, env: Env) {
   const appVersion = cleanShortText(body?.appVersion, 32) ?? null;
   const entries = Array.isArray(body?.entries) ? body.entries.slice(0, 500) : [];
   const now = new Date().toISOString();
-  const rawEventStatements = body?.aggregationVersion === 2
+  const rawRows = body?.aggregationVersion === 2
     ? []
     : entries
-      .map((raw) => normalizeLegacyCloudTreeEvent(raw, user.userId, deviceId, appVersion, now, env))
-      .filter((statement): statement is D1PreparedStatement => Boolean(statement));
+      .map((raw) => normalizeLegacyCloudTreeEvent(raw, user.userId, deviceId, appVersion, now))
+      .filter((row): row is SyncRow => Boolean(row));
+  const rawEventStatements = prepareLegacyEvents(env, rawRows);
   const usageBuckets = normalizeCloudUsageBucketStatements(body?.usageBuckets, user.userId, deviceId, appVersion, now, env);
   const deletedUsageBuckets = normalizeDeletedUsageBucketStatements(
     body?.deletedUsageBucketIds,
@@ -1617,7 +1618,7 @@ async function syncCloudTreeEvents(request: Request, env: Env) {
   if (statements.length) await env.DB.batch(statements as D1PreparedStatement[]);
   return json({
     ok: true,
-    synced: rawEventStatements.length,
+    synced: rawRows.length,
     syncedUsageBuckets: usageBuckets.count,
     deletedUsageBuckets: deletedUsageBuckets.count,
     syncedModelStats: modelStats.count,
@@ -2762,14 +2763,34 @@ async function socialGroupLeaderboardDataForRange(
   };
 }
 
+// Only placeholder tuples are expanded. Every value, including IDs and user text,
+// remains bound. Count each row's full width, not just the variable columns.
+type SyncRow = Array<string | number | null>;
+
+function prepareSyncRows(env: Env, rows: SyncRow[], sql: string): D1PreparedStatement[] {
+  if (!rows.length) return [];
+  const width = rows[0].length;
+  if (!width || width > D1_MAX_BOUND_PARAMETERS || rows.some((row) => row.length !== width)) {
+    throw new Error("Invalid sync row width");
+  }
+  const tuple = "(" + Array(width).fill("?").join(", ") + ")";
+  const batchSize = Math.floor(D1_MAX_BOUND_PARAMETERS / width);
+  const statements: D1PreparedStatement[] = [];
+  for (let start = 0; start < rows.length; start += batchSize) {
+    const batch = rows.slice(start, start + batchSize);
+    const query = sql.replace("/*rows*/", Array(batch.length).fill(tuple).join(", "));
+    statements.push(env.DB.prepare(query).bind(...batch.flat()));
+  }
+  return statements;
+}
+
 function normalizeLegacyCloudTreeEvent(
   raw: unknown,
   userId: string,
   fallbackDeviceId: string,
   appVersion: string | null,
   now: string,
-  env: Env,
-) {
+): SyncRow | undefined {
   const input = raw as Record<string, unknown> | undefined;
   if (!input || typeof input !== "object") return undefined;
   const eventId = cleanShortText(input.id, 160);
@@ -2779,11 +2800,28 @@ function normalizeLegacyCloudTreeEvent(
   const source = normalizeTreeEventSource(input.source, eventId);
   const tokens = normalizeTokenCount(input.tokens);
   if (!eventId || !createdAt || source === "cloud-sync" || tokens === undefined) return undefined;
-  return env.DB.prepare(
+  return [
+    userId,
+    eventId,
+    cleanShortText(input.deviceId, 80) ?? fallbackDeviceId,
+    createdAt,
+    source,
+    tokens,
+    normalizeTokenCount(input.inputTokens) ?? null,
+    normalizeTokenCount(input.outputTokens) ?? null,
+    normalizeTokenCount(input.cacheReadTokens) ?? null,
+    normalizeTokenCount(input.cacheWriteTokens) ?? null,
+    appVersion,
+    now,
+  ];
+}
+
+function prepareLegacyEvents(env: Env, rows: SyncRow[]) {
+  return prepareSyncRows(env, rows,
     `INSERT INTO tree_events (
        user_id, event_id, device_id, created_at, source, tokens,
        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, app_version, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES /*rows*/
      ON CONFLICT(user_id, event_id) DO UPDATE SET
        device_id = excluded.device_id,
        created_at = excluded.created_at,
@@ -2804,19 +2842,6 @@ function normalizeLegacyCloudTreeEvent(
         OR COALESCE(tree_events.cache_read_tokens, -1) != COALESCE(excluded.cache_read_tokens, -1)
         OR COALESCE(tree_events.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)
         OR COALESCE(tree_events.app_version, '') != COALESCE(excluded.app_version, '')`,
-  ).bind(
-    userId,
-    eventId,
-    cleanShortText(input.deviceId, 80) ?? fallbackDeviceId,
-    createdAt,
-    source,
-    tokens,
-    normalizeTokenCount(input.inputTokens) ?? null,
-    normalizeTokenCount(input.outputTokens) ?? null,
-    normalizeTokenCount(input.cacheReadTokens) ?? null,
-    normalizeTokenCount(input.cacheWriteTokens) ?? null,
-    appVersion,
-    now,
   );
 }
 
@@ -2872,12 +2897,16 @@ function normalizeCloudUsageBucketStatements(
   return {
     count: buckets.length,
     ids: buckets.map((row) => row.id),
-    statements: buckets.map((row) => env.DB.prepare(
+    statements: prepareSyncRows(env, buckets.map((row) => [
+      userId, deviceId, row.id, row.startedAt, row.source, row.model, row.tokens,
+      row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens,
+      row.eventCount, appVersion, now,
+    ]),
       `INSERT INTO tree_usage_buckets (
          user_id, device_id, bucket_id, started_at, source, model, tokens,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
          event_count, app_version, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES /*rows*/
        ON CONFLICT(user_id, device_id, bucket_id) DO UPDATE SET
          started_at = excluded.started_at,
          source = excluded.source,
@@ -2900,22 +2929,7 @@ function normalizeCloudUsageBucketStatements(
           OR COALESCE(tree_usage_buckets.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)
           OR tree_usage_buckets.event_count != excluded.event_count
           OR COALESCE(tree_usage_buckets.app_version, '') != COALESCE(excluded.app_version, '')`,
-    ).bind(
-      userId,
-      deviceId,
-      row.id,
-      row.startedAt,
-      row.source,
-      row.model,
-      row.tokens,
-      row.inputTokens,
-      row.outputTokens,
-      row.cacheReadTokens,
-      row.cacheWriteTokens,
-      row.eventCount,
-      appVersion,
-      now,
-    )),
+    ),
   };
 }
 
@@ -3076,38 +3090,27 @@ function normalizeCloudModelStatStatements(
       ...(body?.modelStatsEnabled === false && !rawRows
         ? [env.DB.prepare("DELETE FROM tree_model_stats WHERE user_id = ? AND device_id = ?").bind(userId, deviceId)]
         : []),
-      ...rows.map((row) =>
-        env.DB.prepare(
-          `INSERT INTO tree_model_stats (
-             user_id, device_id, date, source, model, tokens,
-             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(user_id, device_id, date, source, model) DO UPDATE SET
-             tokens = excluded.tokens,
-             input_tokens = excluded.input_tokens,
-             output_tokens = excluded.output_tokens,
-             cache_read_tokens = excluded.cache_read_tokens,
-             cache_write_tokens = excluded.cache_write_tokens,
-             updated_at = excluded.updated_at
-           WHERE tree_model_stats.tokens != excluded.tokens
-              OR COALESCE(tree_model_stats.input_tokens, -1) != COALESCE(excluded.input_tokens, -1)
-              OR COALESCE(tree_model_stats.output_tokens, -1) != COALESCE(excluded.output_tokens, -1)
-              OR COALESCE(tree_model_stats.cache_read_tokens, -1) != COALESCE(excluded.cache_read_tokens, -1)
-              OR COALESCE(tree_model_stats.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)`,
-        ).bind(
-          userId,
-          deviceId,
-          row.date,
-          row.source,
-          row.model,
-          row.tokens,
-          row.inputTokens ?? null,
-          row.outputTokens ?? null,
-          row.cacheReadTokens ?? null,
-          row.cacheWriteTokens ?? null,
-          now,
-        ),
+      ...prepareSyncRows(env, rows.map((row) => [
+        userId, deviceId, row.date, row.source, row.model, row.tokens, row.inputTokens ?? null,
+        row.outputTokens ?? null, row.cacheReadTokens ?? null, row.cacheWriteTokens ?? null, now,
+      ]),
+        `INSERT INTO tree_model_stats (
+           user_id, device_id, date, source, model, tokens,
+           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at
+         )
+         VALUES /*rows*/
+         ON CONFLICT(user_id, device_id, date, source, model) DO UPDATE SET
+           tokens = excluded.tokens,
+           input_tokens = excluded.input_tokens,
+           output_tokens = excluded.output_tokens,
+           cache_read_tokens = excluded.cache_read_tokens,
+           cache_write_tokens = excluded.cache_write_tokens,
+           updated_at = excluded.updated_at
+         WHERE tree_model_stats.tokens != excluded.tokens
+            OR COALESCE(tree_model_stats.input_tokens, -1) != COALESCE(excluded.input_tokens, -1)
+            OR COALESCE(tree_model_stats.output_tokens, -1) != COALESCE(excluded.output_tokens, -1)
+            OR COALESCE(tree_model_stats.cache_read_tokens, -1) != COALESCE(excluded.cache_read_tokens, -1)
+            OR COALESCE(tree_model_stats.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)`,
       ),
     ],
     rows,
@@ -3143,43 +3146,30 @@ function legacyModelUsageBucketStatements(
   now: string,
   env: Env,
 ) {
-  return rows.map((row) => {
-    const bucketId = `legacy-model-v1|${row.date}|${row.source}|${row.model}`;
-    return env.DB.prepare(
-      `INSERT INTO tree_usage_buckets (
-         user_id, device_id, bucket_id, started_at, source, model, tokens,
-         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-         event_count, app_version, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-       ON CONFLICT(user_id, device_id, bucket_id) DO UPDATE SET
-         tokens = excluded.tokens,
-         input_tokens = excluded.input_tokens,
-         output_tokens = excluded.output_tokens,
-         cache_read_tokens = excluded.cache_read_tokens,
-         cache_write_tokens = excluded.cache_write_tokens,
-         app_version = excluded.app_version,
-         updated_at = excluded.updated_at
-       WHERE tree_usage_buckets.tokens != excluded.tokens
-          OR COALESCE(tree_usage_buckets.input_tokens, -1) != COALESCE(excluded.input_tokens, -1)
-          OR COALESCE(tree_usage_buckets.output_tokens, -1) != COALESCE(excluded.output_tokens, -1)
-          OR COALESCE(tree_usage_buckets.cache_read_tokens, -1) != COALESCE(excluded.cache_read_tokens, -1)
-          OR COALESCE(tree_usage_buckets.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)`,
-    ).bind(
-      userId,
-      deviceId,
-      bucketId,
-      `${row.date}T12:00:00.000Z`,
-      row.source,
-      row.model,
-      row.tokens,
-      row.inputTokens ?? null,
-      row.outputTokens ?? null,
-      row.cacheReadTokens ?? null,
-      row.cacheWriteTokens ?? null,
-      appVersion,
-      now,
-    );
-  });
+  return prepareSyncRows(env, rows.map((row) => [
+    userId, deviceId, `legacy-model-v1|${row.date}|${row.source}|${row.model}`,
+    `${row.date}T12:00:00.000Z`, row.source, row.model, row.tokens, row.inputTokens ?? null,
+    row.outputTokens ?? null, row.cacheReadTokens ?? null, row.cacheWriteTokens ?? null, 1, appVersion, now,
+  ]),
+    `INSERT INTO tree_usage_buckets (
+       user_id, device_id, bucket_id, started_at, source, model, tokens,
+       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+       event_count, app_version, updated_at
+     ) VALUES /*rows*/
+     ON CONFLICT(user_id, device_id, bucket_id) DO UPDATE SET
+       tokens = excluded.tokens,
+       input_tokens = excluded.input_tokens,
+       output_tokens = excluded.output_tokens,
+       cache_read_tokens = excluded.cache_read_tokens,
+       cache_write_tokens = excluded.cache_write_tokens,
+       app_version = excluded.app_version,
+       updated_at = excluded.updated_at
+     WHERE tree_usage_buckets.tokens != excluded.tokens
+        OR COALESCE(tree_usage_buckets.input_tokens, -1) != COALESCE(excluded.input_tokens, -1)
+        OR COALESCE(tree_usage_buckets.output_tokens, -1) != COALESCE(excluded.output_tokens, -1)
+        OR COALESCE(tree_usage_buckets.cache_read_tokens, -1) != COALESCE(excluded.cache_read_tokens, -1)
+        OR COALESCE(tree_usage_buckets.cache_write_tokens, -1) != COALESCE(excluded.cache_write_tokens, -1)`,
+  );
 }
 
 function legacyCloudDeviceStatsStatement(

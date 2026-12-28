@@ -894,10 +894,16 @@ modelStatsCacheDevice.ledger.settings.cloudSyncEnabled = true;
 modelStatsCacheDevice.ledger.settings.treeStartMode = "new";
 status = await modelStatsCacheDevice.service.syncCloudTree({ force: true });
 assert(!status.error, `model stat cache seed sync failed: ${status.error}`);
+const summaryPosts = () => modelStatsCacheCloud.requests.filter((r) => r.path === "/api/tree/events");
+const postsAfterSeed = summaryPosts().length;
+const requestsAfterSeed = modelStatsCacheCloud.requests.length;
 const bucketUploadCountAfterSeed = modelStatsCacheCloud.requests.filter(
   (request) => request.path === "/api/tree/events" && Array.isArray(request.body?.usageBuckets),
 ).length;
 status = await modelStatsCacheDevice.service.syncCloudTree();
+assert(summaryPosts().length === postsAfterSeed, "unchanged auto-sync should not POST a device snapshot");
+assert(modelStatsCacheCloud.requests.slice(requestsAfterSeed).some((r) => r.path.startsWith("/api/tree") && r.method === "GET"),
+  "idle auto-sync must still pull other devices");
 assert(!status.error, `model stat cache repeat sync failed: ${status.error}`);
 assert(
   modelStatsCacheCloud.requests.filter(
@@ -913,6 +919,7 @@ assert(
   ).length === bucketUploadCountAfterSeed,
   "manual cloud sync should not resend unchanged aggregate usage buckets",
 );
+assert(summaryPosts().length === postsAfterSeed + 1, "manual refresh should still reconcile device stats");
 modelStatsCacheDevice.ledger.entries.unshift(
   localEntry("model-cache-2", "model-cache-device", "codex-session", "2026-05-27T02:20:00.000Z", 100),
 );
@@ -924,6 +931,19 @@ assert(
   ).length === bucketUploadCountAfterSeed + 1,
   "a changed aggregate usage bucket should upload on the next cloud sync",
 );
+assert(summaryPosts().length === postsAfterSeed + 2 && summaryPosts().at(-1).body.deviceStats?.entryCount === 2,
+  "one changed bucket and updated totals should travel in one POST");
+const summaryCache = modelStatsCacheDevice.files.get("model-cache:cloud");
+summaryCache.deviceSummarySentAt -= 6 * 60 * 60 * 1000;
+status = await modelStatsCacheDevice.service.syncCloudTree();
+assert(!status.error && summaryPosts().length === postsAfterSeed + 3,
+  "quiet devices should periodically refresh their last sync time");
+modelStatsCacheDevice.ledger.entries.length = 0;
+status = await modelStatsCacheDevice.service.syncCloudTree();
+const removal = summaryPosts().at(-1).body;
+assert(!status.error && summaryPosts().length === postsAfterSeed + 4 && removal.deletedUsageBucketIds?.length &&
+  removal.deviceStats?.entryCount === 0 && removal.deviceStats.tokens === 0,
+  "deletion-only uploads should include zeroed device stats in the same POST");
 modelStatsCacheDevice.service.stop();
 
 const legacyModelCloud = createFakeCloud();

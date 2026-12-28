@@ -55,6 +55,8 @@ interface LeaderboardAuthSessionResponse {
 
 interface CloudSyncFile {
   syncProtocol?: number;
+  deviceSummaryHash?: string;
+  deviceSummarySentAt?: number;
   usageBucketSignatures?: Record<string, string>;
   syncedAchievementIds?: string[];
   lastUploadedCount?: number;
@@ -147,7 +149,8 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
   let cloudSyncFailureCount = 0;
   let cloudSyncRetryNotBefore = 0;
 
-  const CLOUD_CHANGE_SYNC_DELAY_MS = 60_000;
+  const CLOUD_CHANGE_SYNC_DELAY_MS = 5 * 60_000;
+  const DEVICE_REFRESH_MS = 6 * 60 * 60_000;
   const CLOUD_BUCKET_UPLOAD_SIZE = 200;
 
   const configured = Boolean(options.apiUrl);
@@ -465,7 +468,16 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
 
       const snapshot = options.cloudUsageSnapshot();
       const replaceLegacyUsageBuckets = state.syncProtocol !== 2;
-      if (!replaceLegacyUsageBuckets) await syncCloudDeviceSnapshot(snapshot, false);
+      const summary = {
+        device: options.deviceInfo(),
+        deviceStats: { entryCount: snapshot.entryCount, tokens: snapshot.tokens },
+      };
+      const deviceSummaryHash = createHash("sha256")
+        .update(JSON.stringify([auth.profile.id, options.deviceId(), options.currentAppVersion(), summary]))
+        .digest("hex");
+      const sentAt = now().getTime();
+      const age = sentAt - (state.deviceSummarySentAt ?? 0);
+      const refresh = syncOptions.force || deviceSummaryHash !== state.deviceSummaryHash || age < 0 || age >= DEVICE_REFRESH_MS;
       const previousBucketSignatures = { ...(state.usageBucketSignatures ?? {}) };
       const currentBucketSignatures = Object.fromEntries(
         snapshot.buckets.map((bucket) => [bucket.id, cloudUsageBucketSignature(bucket)]),
@@ -475,6 +487,11 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
       );
       const deletedBucketIds = Object.keys(previousBucketSignatures).filter((id) => !(id in currentBucketSignatures));
 
+      // The last step of a legacy migration has to run after all bucket checkpoints.
+      // On normal syncs attach metadata to the first upload, including deletion-only syncs.
+      let pendingSummary = !replaceLegacyUsageBuckets && (changedBuckets.length || deletedBucketIds.length)
+        ? summary : undefined;
+      const sentSummary = refresh || replaceLegacyUsageBuckets || Boolean(pendingSummary);
       for (const chunk of chunkArray(changedBuckets, CLOUD_BUCKET_UPLOAD_SIZE)) {
         if (!chunk.length) continue;
         await requestJson(apiUrl("/api/tree/events"), {
@@ -483,10 +500,12 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
           body: {
             deviceId: options.deviceId(),
             aggregationVersion: 2,
+            ...pendingSummary,
             usageBuckets: chunk,
             appVersion: options.currentAppVersion(),
           },
         });
+        pendingSummary = undefined;
         uploadedCount += chunk.reduce((total, bucket) => total + bucket.eventCount, 0);
         for (const bucket of chunk) previousBucketSignatures[bucket.id] = currentBucketSignatures[bucket.id];
         state = checkpointCloudBucketState(state, previousBucketSignatures);
@@ -501,16 +520,30 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
           body: {
             deviceId: options.deviceId(),
             aggregationVersion: 2,
+            ...pendingSummary,
             deletedUsageBucketIds: chunk,
             appVersion: options.currentAppVersion(),
           },
         });
+        pendingSummary = undefined;
         for (const id of chunk) delete previousBucketSignatures[id];
         state = checkpointCloudBucketState(state, previousBucketSignatures);
         writeCloudSyncState(state);
       }
 
-      if (replaceLegacyUsageBuckets) await syncCloudDeviceSnapshot(snapshot, true);
+      if (replaceLegacyUsageBuckets || (refresh && !changedBuckets.length && !deletedBucketIds.length)) {
+        await requestJson(apiUrl("/api/tree/events"), {
+          method: "POST",
+          token: auth.token,
+          body: {
+            deviceId: options.deviceId(),
+            ...summary,
+            aggregationVersion: 2,
+            replaceLegacyUsageBuckets,
+            appVersion: options.currentAppVersion(),
+          },
+        });
+      }
 
       const syncedAchievementIds = new Set(syncOptions.force ? [] : state.syncedAchievementIds ?? []);
       const localAchievements = options.getAchievements().unlocked.filter((item) => !syncedAchievementIds.has(item.id));
@@ -534,6 +567,7 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
         {
           ...state,
           syncProtocol: 2,
+          ...(sentSummary ? { deviceSummaryHash, deviceSummarySentAt: sentAt } : {}),
           usageBucketSignatures: previousBucketSignatures,
           syncedAchievementIds: [...syncedAchievementIds],
         },
@@ -1070,27 +1104,11 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
     };
   }
 
-  async function syncCloudDeviceSnapshot(snapshot: CloudUsageSnapshot, replaceLegacyUsageBuckets: boolean) {
-    await requestJson(apiUrl("/api/tree/events"), {
-      method: "POST",
-      token: auth.token,
-      body: {
-        deviceId: options.deviceId(),
-        device: options.deviceInfo(),
-        aggregationVersion: 2,
-        replaceLegacyUsageBuckets,
-        deviceStats: {
-          entryCount: snapshot.entryCount,
-          tokens: snapshot.tokens,
-        },
-        appVersion: options.currentAppVersion(),
-      },
-    });
-  }
-
   function readCloudSyncState(): CloudSyncFile {
     const state = options.readJsonFile<CloudSyncFile>(options.cloudSyncPath());
     return {
+      deviceSummaryHash: typeof state?.deviceSummaryHash === "string" ? state.deviceSummaryHash : undefined,
+      deviceSummarySentAt: positiveInteger(state?.deviceSummarySentAt),
       syncProtocol: state?.syncProtocol === 2 ? 2 : undefined,
       usageBucketSignatures: normalizeBucketSignatures(state?.usageBucketSignatures),
       syncedAchievementIds: Array.isArray(state?.syncedAchievementIds)
@@ -1106,6 +1124,8 @@ export function createLeaderboardService(options: LeaderboardServiceOptions) {
 
   function writeCloudSyncState(state: CloudSyncFile) {
     options.writeJsonAtomic(options.cloudSyncPath(), {
+      deviceSummaryHash: state.deviceSummaryHash,
+      deviceSummarySentAt: state.deviceSummarySentAt,
       syncProtocol: state.syncProtocol === 2 ? 2 : undefined,
       usageBucketSignatures: normalizeBucketSignatures(state.usageBucketSignatures),
       syncedAchievementIds: [...new Set(state.syncedAchievementIds ?? [])],
